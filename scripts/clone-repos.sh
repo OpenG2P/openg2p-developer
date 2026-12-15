@@ -22,9 +22,21 @@ IAM_REF="${IAM_REF:-develop}"
 MASTER_DATA_REF="${MASTER_DATA_REF:-develop}"
 FARMER_REGISTRY_REF="${FARMER_REGISTRY_REF:-1.3}"
 NSR_REF="${NSR_REF:-1.1}"
+# Default must match .env.example: develop is still the old fat build model
+# (RP_VERSION 1.2.2-rc.509, extension 1.0.0, no amd64 FROM pin), which does not
+# work against the rc.557 platform pin this repo ships.
+VSSS_REF="${VSSS_REF:-feat/vsss-1.2-inverted-build}"
+# The custom-extension slot. Override VSSS_REPO_URL to stand the stack up from
+# a different extension repo (a fork, or another registry entirely) without
+# editing this file. The checkout keeps the directory name below, so whatever
+# is cloned must carry its own .openg2p-extension.yaml -- that manifest, not
+# the repo name, decides the variant, databases, ports and Keycloak client.
+VSSS_REPO_URL="${VSSS_REPO_URL:-https://github.com/asierNebiyou/openg2p-registry-vsss-extensions.git}"
 G2P_BRIDGE_REF="${G2P_BRIDGE_REF:-develop}"
 SPAR_REF="${SPAR_REF:-develop}"
 AWE_REF="${AWE_REF:-develop}"
+REGISTRY_CONNECTOR_REF="${REGISTRY_CONNECTOR_REF:-develop}"
+FASTAPI_COMMON_REF="${FASTAPI_COMMON_REF:-develop}"
 
 clone_repo() {
   local name="$1"
@@ -36,6 +48,12 @@ clone_repo() {
   local target="${OPENG2P_WORKSPACE}/${path}"
   if [[ -d "${target}/.git" ]]; then
     echo "==> Updating ${name} (${target})"
+    # Clones below are --single-branch, so the remote only tracks the ref it was
+    # first cloned at and `git fetch origin` never sees any other branch. When
+    # the pinned ref later changes, the checkout below then fails with
+    # "pathspec ... did not match any file(s) known to git" on a repo that looks
+    # perfectly healthy. Widen the refspec before fetching so a repin works.
+    git -C "$target" remote set-branches origin '*' 2>/dev/null || true
     if [[ -n "$depth" ]]; then
       git -C "$target" fetch --depth "$depth" origin "$ref" 2>/dev/null \
         || git -C "$target" fetch --tags --prune origin
@@ -69,6 +87,24 @@ clone_repo_key() {
     pbms)
       clone_repo "OpenG2P PBMS" "https://github.com/OpenG2P/pbms.git" "$PBMS_REF" "pbms"
       ;;
+    pbms_connectors)
+      clone_repo "OpenG2P PBMS Connectors" "https://github.com/OpenG2P/pbms-connectors.git" "$PBMS_REF" "pbms-connectors"
+      ;;
+    registry_connector)
+      clone_repo "OpenG2P Registry Connector" "https://github.com/OpenG2P/registry-connector.git" "$REGISTRY_CONNECTOR_REF" "registry-connector"
+      ;;
+    fastapi_common)
+      # Cloned into the workspace rather than installed straight from git.
+      # install-pbms-bg-tasks.sh, install-bridge.sh, install-spar.sh and
+      # install-registry-extension.sh all need this package, so a setup used to
+      # clone the same repo from GitHub four or more times, and ANY one of those
+      # clones failing killed the step minutes from the end:
+      #   error: RPC failed; curl 56 Recv failure: Operation timed out
+      #   ERROR: Failed to build 'git+https://.../openg2p-fastapi-common@develop'
+      # One workspace checkout is faster, survives a flaky network, and matches
+      # how every other OpenG2P repo here is handled.
+      clone_repo "OpenG2P FastAPI Common" "https://github.com/openg2p/openg2p-fastapi-common.git" "$FASTAPI_COMMON_REF" "openg2p-fastapi-common"
+      ;;
     odoo_commons)
       clone_repo "OpenG2P Odoo Commons" "https://github.com/OpenG2P/openg2p-odoo-commons.git" "$PBMS_REF" "openg2p-odoo-commons"
       ;;
@@ -90,6 +126,9 @@ clone_repo_key() {
     national_social_registry)
       clone_repo "National Social Registry" "https://gitlab.com/openg2p/registry/national-social-registry.git" "$NSR_REF" "national-social-registry"
       ;;
+    village_social_security_registry)
+      clone_repo "Village Social Security System" "$VSSS_REPO_URL" "$VSSS_REF" "village-social-security-registry"
+      ;;
     g2p_bridge)
       clone_repo "G2P Bridge" "https://github.com/OpenG2P/g2p-bridge.git" "$G2P_BRIDGE_REF" "g2p-bridge"
       ;;
@@ -106,7 +145,16 @@ clone_repo_key() {
   esac
 }
 
-REPO_KEYS="$(clone_profile_repo_keys "$PROFILE" || exit 1)"
+# CLONE_REPO_KEYS lets a caller ask for exactly the repositories it needs instead
+# of a whole profile. The Docker paths use it: docker-vsss-up only needs the VSSS
+# product repo, because IAM, AWE, Master Data and the registry platform all run
+# as published images there and their source is never read.
+if [[ -n "${CLONE_REPO_KEYS:-}" ]]; then
+  REPO_KEYS="$CLONE_REPO_KEYS"
+  PROFILE="${PROFILE} (explicit keys: ${CLONE_REPO_KEYS})"
+else
+  REPO_KEYS="$(clone_profile_repo_keys "$PROFILE" || exit 1)"
+fi
 
 echo "============================================="
 echo " Clone profile: ${PROFILE}"

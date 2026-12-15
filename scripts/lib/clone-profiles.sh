@@ -8,6 +8,7 @@ clone_profile_normalize() {
   case "$profile" in
     nsr) echo "national-social-registry" ;;
     farmer) echo "farmer-registry" ;;
+    vsss) echo "village-social-security-registry" ;;
     *) echo "$profile" ;;
   esac
 }
@@ -18,6 +19,7 @@ Profiles (use with make clone PROFILE=... or make setup PROFILE=...):
 
   registry                  Shared Registry Gen2 core + Farmer + NSR + sample data
   national-social-registry  NSR only (platform, IAM, AWE, UI, NSR, sample data)
+  village-social-security-registry  VSSS only (platform, IAM, AWE, UI, VSSS)
   farmer-registry           Farmer Registry only (platform, IAM, AWE, UI, farmer)
   pbms                      Odoo / PBMS stack + Farmer Registry (for bg tasks)
   bridge                    G2P Bridge only
@@ -35,25 +37,28 @@ clone_profile_repo_keys() {
     infra)
       ;;
     farmer-registry)
-      echo "registry_platform iam_service master_data_service awe farmer_registry openg2p_data"
+      echo "fastapi_common registry_platform iam_service master_data_service awe farmer_registry openg2p_data"
       ;;
     national-social-registry)
-      echo "registry_platform iam_service master_data_service awe national_social_registry openg2p_data"
+      echo "fastapi_common registry_platform iam_service master_data_service awe national_social_registry openg2p_data"
+      ;;
+    village-social-security-registry)
+      echo "fastapi_common registry_platform iam_service master_data_service awe village_social_security_registry openg2p_data"
       ;;
     registry)
-      echo "registry_platform iam_service master_data_service awe farmer_registry national_social_registry openg2p_data"
+      echo "fastapi_common registry_platform iam_service master_data_service awe farmer_registry national_social_registry village_social_security_registry openg2p_data"
       ;;
     pbms)
-      echo "odoo pbms odoo_commons registry_platform iam_service master_data_service awe farmer_registry openg2p_data"
+      echo "fastapi_common odoo pbms pbms_connectors registry_connector odoo_commons registry_platform iam_service master_data_service awe farmer_registry openg2p_data"
       ;;
     bridge)
-      echo "g2p_bridge"
+      echo "fastapi_common g2p_bridge"
       ;;
     spar)
-      echo "spar"
+      echo "fastapi_common spar"
       ;;
     full)
-      echo "odoo pbms odoo_commons registry_platform iam_service master_data_service openg2p_data farmer_registry national_social_registry g2p_bridge spar awe"
+      echo "fastapi_common odoo pbms pbms_connectors registry_connector odoo_commons registry_platform iam_service master_data_service openg2p_data farmer_registry national_social_registry village_social_security_registry g2p_bridge spar awe"
       ;;
     *)
       echo "Unknown PROFILE '${1}'. Valid profiles:" >&2

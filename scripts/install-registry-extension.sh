@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Retry pip on flaky git+https clones (see lib/pip-retry.sh).
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/pip-retry.sh"
+
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
@@ -33,13 +36,28 @@ for dep_dir in "$CORE_DIR" "$IAM_CORE_DIR" "$EXTENSION_DIR"; do
   fi
 done
 
+# CryptoFactory lives at openg2p_fastapi_common.crypto on develop; PyPI tags
+# (e.g. 1.1.6) still only have utils.crypto. Registry core imports the new path.
+# Prefer the workspace checkout (clone-repos.sh key "fastapi_common") and fall
+# back to GitHub only when it is absent. Installing straight from git+https made
+# every setup re-clone this repo once per service, and a single dropped clone
+# ("RPC failed; curl 56", "fatal: early EOF") aborted the whole install step.
+_FASTAPI_COMMON_LOCAL="${OPENG2P_WORKSPACE:-${ROOT_DIR}/../openg2p-workspace}/openg2p-fastapi-common/openg2p-fastapi-common"
+if [[ -f "${_FASTAPI_COMMON_LOCAL}/pyproject.toml" ]]; then
+  FASTAPI_COMMON="${_FASTAPI_COMMON_LOCAL}"
+else
+  FASTAPI_COMMON='git+https://github.com/openg2p/openg2p-fastapi-common@develop#subdirectory=openg2p-fastapi-common'
+fi
+
 install_into_venv() {
   local project_dir="$1"
   (
     cd "$project_dir"
     # shellcheck disable=SC1091
     source venv/bin/activate
-    pip install "$CORE_DIR" "$IAM_CORE_DIR" "$EXTENSION_DIR" greenlet openg2p-fastapi-auth
+    pip install "$FASTAPI_COMMON" "$CORE_DIR" "$IAM_CORE_DIR" "$EXTENSION_DIR" greenlet openg2p-fastapi-auth
+    # fastapi-common's develop pin can pull SQLAlchemy 2.0.20, which crashes on Python 3.13.
+    pip install 'SQLAlchemy>=2.0.41,<2.1'
   )
 }
 
@@ -50,7 +68,8 @@ install_into_venv "$CELERY_DIR"
   cd "$CELERY_BEAT_DIR"
   # shellcheck disable=SC1091
   source venv/bin/activate
-  pip install "$CORE_DIR" "$IAM_CORE_DIR" "$EXTENSION_DIR" greenlet openg2p-fastapi-auth
+  pip install "$FASTAPI_COMMON" "$CORE_DIR" "$IAM_CORE_DIR" "$EXTENSION_DIR" greenlet openg2p-fastapi-auth
+  pip install 'SQLAlchemy>=2.0.41,<2.1'
 )
 
 echo "Installed registry core, IAM core, and ${VARIANT} extension into API, Celery worker, and Celery beat venvs."

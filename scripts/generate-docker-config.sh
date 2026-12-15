@@ -31,12 +31,50 @@ FARMER_REGISTRY_STAFF_API_PORT="${FARMER_REGISTRY_STAFF_API_PORT:-8001}"
 FARMER_REGISTRY_UI_PORT="${FARMER_REGISTRY_UI_PORT:-3001}"
 NSR_REGISTRY_STAFF_API_PORT="${NSR_REGISTRY_STAFF_API_PORT:-8011}"
 NSR_REGISTRY_UI_PORT="${NSR_REGISTRY_UI_PORT:-3002}"
+VSSS_REGISTRY_STAFF_API_PORT="${VSSS_REGISTRY_STAFF_API_PORT:-8021}"
+VSSS_REGISTRY_UI_PORT="${VSSS_REGISTRY_UI_PORT:-3020}"
 STAFF_PORTAL_UI_PORT="${STAFF_PORTAL_UI_PORT:-3000}"
 REGISTRY_AUTH_ENABLED="${REGISTRY_AUTH_ENABLED:-false}"
+
+# Docker IAM networking vs browser URLs:
+# - Fetch OIDC discovery via Compose DNS (keycloak), not 127.0.0.1.
+# - KC_HOSTNAME makes discovery advertise localhost for browsers.
+# - IAM must exchange codes / fetch JWKS on keycloak DNS — localhost:8080
+#   inside the IAM container is not Keycloak (host-gateway does not win over
+#   127.0.0.1 in /etc/hosts). Override back-channel endpoints on the provider.
+LOGIN_PROVIDERS_JSON="${GENERATED_DIR}/iam/data/login_providers.json"
+if [[ -f "${LOGIN_PROVIDERS_JSON}" ]]; then
+  python3 - "${LOGIN_PROVIDERS_JSON}" "${KEYCLOAK_PORT}" <<'PY'
+import json, sys
+path, kc_port = sys.argv[1], sys.argv[2]
+rows = json.load(open(path, encoding="utf-8"))
+base_kc = f"http://keycloak:{kc_port}/realms/staff"
+base_browser = f"http://localhost:{kc_port}/realms/staff"
+desired = {
+    "server_metadata_url": f"{base_kc}/.well-known/openid-configuration",
+    "authorization_endpoint": f"{base_browser}/protocol/openid-connect/auth",
+    "token_endpoint": f"{base_kc}/protocol/openid-connect/token",
+    "userinfo_endpoint": f"{base_kc}/protocol/openid-connect/userinfo",
+    "jwks_uri": f"{base_kc}/protocol/openid-connect/certs",
+}
+changed = False
+for row in rows:
+    for key, value in desired.items():
+        if row.get(key) != value:
+            row[key] = value
+            changed = True
+if changed:
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(rows, fh, indent=2)
+        fh.write("\n")
+    print(f"Rewrote Docker IAM IdP endpoints (browser auth=localhost, back-channel=keycloak:{kc_port})")
+PY
+fi
 
 mkdir -p \
   "${GENERATED_DIR}/farmer-registry/docker" \
   "${GENERATED_DIR}/national-social-registry/docker" \
+  "${GENERATED_DIR}/village-social-security-registry/docker" \
   "${GENERATED_DIR}/iam/docker" \
   "${GENERATED_DIR}/awe/docker/config" \
   "${GENERATED_DIR}/staff-portal/docker"
@@ -73,6 +111,31 @@ render_registry_variant() {
   local out="${GENERATED_DIR}/${variant_dir}/docker"
   mkdir -p "$out"
 
+  # Each variant gets its OWN Redis logical database.
+  #
+  # Every variant's celery-beat container runs `worker --beat -Q celery`, so
+  # with a shared broker db they all consume ONE `celery` queue: each beat
+  # enqueues the same producer task names, and any variant's beat-worker can
+  # pick up a task another variant's beat scheduled. The producers claim rows
+  # (PENDING -> PROCESSING) but only commit after dispatching, so two
+  # concurrent runs both see the same PENDING row and dispatch it twice. The
+  # second worker run then hits
+  #   duplicate key value violates unique constraint "incoming_classified_data_pkey"
+  # and its error path resets classification_status to PENDING, so the row is
+  # re-dispatched on every tick forever while the record itself is already
+  # ingested.
+  #
+  # Separate logical dbs give each variant its own `celery` queue, which is
+  # enough to stop the cross-variant half of this. Keep 0-9 for the other
+  # services (see CONNECTOR_REDIS_DB in .env).
+  local redis_db
+  case "${variant_dir}" in
+    farmer-registry)                  redis_db=10 ;;
+    national-social-registry)         redis_db=11 ;;
+    village-social-security-registry) redis_db=12 ;;
+    *)                                redis_db=13 ;;
+  esac
+
   local common=(
     "{{POSTGRES_PASSWORD}}" "${POSTGRES_PASSWORD}"
     "{{MINIO_ROOT_USER}}" "${MINIO_ROOT_USER}"
@@ -84,6 +147,7 @@ render_registry_variant() {
     "{{REGISTRY_STAFF_API_PORT}}" "${staff_api_port}"
     "{{REGISTRY_UI_PORT}}" "${ui_port}"
     "{{REGISTRY_WORKER_QUEUE}}" "${worker_queue}"
+    "{{REGISTRY_REDIS_DB}}" "${redis_db}"
     "{{REGISTRY_KEYCLOAK_CLIENT_ID}}" "${keycloak_client_id}"
     "{{REGISTRY_UI_APP_MNEMONIC}}" "${ui_app_mnemonic}"
     "{{REGISTRY_AUTH_ENABLED}}" "${auth_enabled}"
@@ -134,6 +198,19 @@ render_registry_variant \
   "nsr-master-data-api" \
   "${REGISTRY_AUTH_ENABLED}"
 
+render_registry_variant \
+  "village-social-security-registry" \
+  "vsss_registry_db" \
+  "vsss_master_data_db" \
+  "${VSSS_REGISTRY_STAFF_API_PORT}" \
+  "${VSSS_REGISTRY_UI_PORT}" \
+  "vsss_registry_worker_queue" \
+  "vsss-registry-staff-portal" \
+  "vsss-registry-staff-portal" \
+  "vsss-registry-staff-api" \
+  "vsss-master-data-api" \
+  "${REGISTRY_AUTH_ENABLED}"
+
 render "${ROOT_DIR}/templates/docker/iam-staff-portal-api.env.tpl" \
   "${GENERATED_DIR}/iam/docker/staff-portal-api.env" \
   "{{POSTGRES_PASSWORD}}" "${POSTGRES_PASSWORD}" \
@@ -142,9 +219,13 @@ render "${ROOT_DIR}/templates/docker/iam-staff-portal-api.env.tpl" \
   "{{MINIO_ENDPOINT}}" "${MINIO_ENDPOINT}" \
   "{{NSR_REGISTRY_STAFF_API_PORT}}" "${NSR_REGISTRY_STAFF_API_PORT}"
 
+# AWE: issuer stays browser-facing (localhost); JWKS/admin use Compose DNS.
+KEYCLOAK_INTERNAL_URL="http://keycloak:${KEYCLOAK_PORT}"
+
 render "${ROOT_DIR}/templates/awe-config.yaml.tpl" \
   "${GENERATED_DIR}/awe/docker/config/default.yaml" \
   "{{KEYCLOAK_URL}}" "${KEYCLOAK_URL}" \
+  "{{KEYCLOAK_INTERNAL_URL}}" "${KEYCLOAK_INTERNAL_URL}" \
   "{{KEYCLOAK_REALM}}" "${KEYCLOAK_REALM}" \
   "{{KEYCLOAK_AWE_RESOLVER_CLIENT_SECRET}}" "${KEYCLOAK_AWE_RESOLVER_CLIENT_SECRET}"
 
@@ -152,6 +233,7 @@ render "${ROOT_DIR}/templates/docker/awe-api.env.tpl" \
   "${GENERATED_DIR}/awe/docker/awe-api.env" \
   "{{POSTGRES_PASSWORD}}" "${POSTGRES_PASSWORD}" \
   "{{KEYCLOAK_URL}}" "${KEYCLOAK_URL}" \
+  "{{KEYCLOAK_INTERNAL_URL}}" "${KEYCLOAK_INTERNAL_URL}" \
   "{{KEYCLOAK_REALM}}" "${KEYCLOAK_REALM}" \
   "{{KEYCLOAK_AWE_RESOLVER_CLIENT_SECRET}}" "${KEYCLOAK_AWE_RESOLVER_CLIENT_SECRET}"
 

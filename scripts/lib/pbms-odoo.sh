@@ -1,19 +1,43 @@
 #!/usr/bin/env bash
 # Shared helpers for native PBMS Odoo (init + run).
+# Paths are always rooted at this repo (PBMS_DEV_ROOT), never at the caller's
+# cwd, so the same script works from any machine and any working directory.
+
+# Retry pip on flaky git+https clones (see lib/pip-retry.sh).
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/pip-retry.sh"
 
 pbms_odoo_load_env() {
   PBMS_DEV_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-  cd "$PBMS_DEV_ROOT"
 
-  if [[ -f .env ]]; then
+  if [[ -f "${PBMS_DEV_ROOT}/.env" ]]; then
+    set -a
     # shellcheck disable=SC1091
-    source .env
+    source "${PBMS_DEV_ROOT}/.env"
+    set +a
   fi
 
+  # Relative workspace paths are relative to the developer repo, not cwd.
   OPENG2P_WORKSPACE="${OPENG2P_WORKSPACE:-../openg2p-workspace}"
-  OPENG2P_WORKSPACE="$(cd "$PBMS_DEV_ROOT" && cd "$OPENG2P_WORKSPACE" && pwd)"
+  if [[ "$OPENG2P_WORKSPACE" != /* ]]; then
+    OPENG2P_WORKSPACE="$(cd "${PBMS_DEV_ROOT}/${OPENG2P_WORKSPACE}" && pwd)"
+  else
+    OPENG2P_WORKSPACE="$(cd "$OPENG2P_WORKSPACE" && pwd)"
+  fi
+
   ODOO_PATH="${ODOO_PATH:-${OPENG2P_WORKSPACE}/odoo17}"
+  if [[ "$ODOO_PATH" != /* ]]; then
+    ODOO_PATH="$(cd "${PBMS_DEV_ROOT}/${ODOO_PATH}" && pwd)"
+  else
+    ODOO_PATH="$(cd "$ODOO_PATH" && pwd)"
+  fi
+
   PBMS_PATH="${PBMS_PATH:-${OPENG2P_WORKSPACE}/pbms}"
+  if [[ "$PBMS_PATH" != /* ]]; then
+    PBMS_PATH="$(cd "${PBMS_DEV_ROOT}/${PBMS_PATH}" && pwd)"
+  else
+    PBMS_PATH="$(cd "$PBMS_PATH" && pwd)"
+  fi
+
   PBMS_ODOO_CONF="${PBMS_DEV_ROOT}/generated/odoo/pbms-odoo.conf"
   PBMS_DB_NAME="${PBMS_DB_NAME:-pbmsdb}"
   PBMS_DB_USER="${PBMS_DB_USER:-pbmsuser}"
@@ -61,6 +85,26 @@ pbms_odoo_ensure_venv() {
     echo "Creating Odoo virtualenv at ${ODOO_PATH}/venv"
     "${python_bin}" -m venv "${ODOO_PATH}/venv"
   fi
+
+  # A venv can exist with no pip in it. `pip install --upgrade pip` uninstalls
+  # the old pip before installing the new one, so an install interrupted at
+  # that moment (Ctrl-C, a killed CI step, a laptop sleeping) leaves the venv
+  # permanently pip-less, and every later run died with
+  #   scripts/lib/pbms-odoo.sh: line NNN: pip: command not found
+  # which looks like a PATH problem and is not. Put pip back instead.
+  if [[ ! -x "${ODOO_PATH}/venv/bin/pip" ]]; then
+    echo "Repairing ${ODOO_PATH}/venv: pip is missing, bootstrapping it ..."
+    # An interrupted pip leaves half-renamed "~ip" directories behind. pip
+    # refuses to treat them as a real distribution but still warns on every
+    # call, and they can shadow a reinstall, so clear them first.
+    rm -rf "${ODOO_PATH}"/venv/lib/python*/site-packages/~*
+    # ensurepip alone is not enough: when the pip PACKAGE is present but the
+    # bin/pip CONSOLE SCRIPT is not, it reports "already satisfied" and exits
+    # without recreating the script. --force-reinstall rewrites both.
+    "${ODOO_PATH}/venv/bin/python" -m ensurepip --upgrade >/dev/null 2>&1 || true
+    "${ODOO_PATH}/venv/bin/python" -m pip install --force-reinstall --quiet pip \
+      || "${python_bin}" -m venv --upgrade-deps "${ODOO_PATH}/venv"
+  fi
 }
 
 pbms_odoo_reconcile_python_deps() {
@@ -68,9 +112,24 @@ pbms_odoo_reconcile_python_deps() {
   # Odoo 17 on Python 3.11+ (expects urllib3 1.26.5 or 2.0.7). Re-apply Odoo pins,
   # then install a modern boto3 for local dev (S3 storage addons).
   echo "Reconciling Odoo core pins with PBMS addon dependencies ..."
-  pip install -r "${ODOO_PATH}/requirements.txt"
   pip install 'boto3>=1.34'
   pip install -r "${ODOO_PATH}/requirements.txt"
+  # community-addons pin pydantic>=2.0.0 and extendable-pydantic<=1.3.0.
+  # 1.3.0 patches pydantic._internal._generate_schema.get_type_ref, which
+  # pydantic 2.11 removed. Leave the venv on the last series that still has it,
+  # and drop the broken 1.3.0 .pth so every later pip/python invoke stays clean.
+  local site
+  site="$(python -c 'import site; print(site.getsitepackages()[0])')"
+  rm -f "${site}/extendable_pydantic_patcher.pth"
+  pip install 'pydantic>=2.10.6,<2.11' 'extendable-pydantic>=1.3.2'
+  # g2p_pbms imports openg2p_g2p_bridge_models, which pulls SQLAlchemy.
+  # 2.0.20 crashes on Python 3.13 (TypingOnly). Prefer a 3.13-safe release;
+  # keep the old pin only on <3.13 so existing envs stay unchanged.
+  if python -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 13) else 1)'; then
+    pip install 'SQLAlchemy>=2.0.41,<2.1'
+  else
+    pip install 'sqlalchemy==2.0.20'
+  fi
 }
 
 pbms_odoo_install_python_deps() {
@@ -79,7 +138,7 @@ pbms_odoo_install_python_deps() {
   source "${ODOO_PATH}/venv/bin/activate"
 
   echo "Installing Odoo core Python dependencies ..."
-  pip install --upgrade pip wheel
+  python -m pip install --upgrade pip wheel
   pip install -r "${ODOO_PATH}/requirements.txt"
 
   # Match PBMS Docker image behaviour: pip install every requirements.txt under
@@ -89,6 +148,7 @@ pbms_odoo_install_python_deps() {
     "${PBMS_PATH}/odoo"
     "${PBMS_PATH}/odoo/extensions"
     "${OPENG2P_WORKSPACE}/openg2p-odoo-commons"
+    "${OPENG2P_WORKSPACE}/pbms-connectors/odoo"
   )
 
   local root req

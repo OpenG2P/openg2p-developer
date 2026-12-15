@@ -38,12 +38,25 @@ services:
 
   minio:
     profiles: [infra, commons, farmer-registry, nsr-registry, farmer-registry-seed, nsr-registry-seed, full]
-    image: minio/minio:latest
+    image: pgsty/minio:RELEASE.2026-08-04T00-00-00Z
     container_name: openg2p-minio
-    command: server /data --console-address ":9001"
+    # Buckets are plain directories under /data, so create them here and drop
+    # the separate minio-init container, which ran `mc mb` and always exited 1:
+    # its default bucket name was `default_bucket`, and S3 names cannot contain
+    # an underscore. Because that first `mc mb` ran under `set -e` with no
+    # `|| true`, it also skipped creating `templates` and `registrant-photos`,
+    # so on a fresh volume the seed's template upload had nowhere to write.
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        mkdir -p /data/"${MINIO_BUCKET_NAME:-default-bucket}" \
+                 /data/templates \
+                 /data/registrant-photos
+        exec minio server /data --console-address ":9001"
     environment:
       MINIO_ROOT_USER: ${MINIO_ROOT_USER:-admin}
       MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-adminsecret}
+      MINIO_BUCKET_NAME: ${MINIO_BUCKET_NAME:-default-bucket}
     ports:
       - "${MINIO_API_PORT:-9000}:9000"
       - "${MINIO_CONSOLE_PORT:-9001}:9001"
@@ -56,28 +69,6 @@ services:
       retries: 10
     restart: unless-stopped
 
-  minio-init:
-    profiles: [infra, commons, farmer-registry, nsr-registry, farmer-registry-seed, nsr-registry-seed, full]
-    image: minio/mc:latest
-    container_name: openg2p-minio-init
-    depends_on:
-      minio:
-        condition: service_healthy
-    environment:
-      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-admin}
-      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-adminsecret}
-      MINIO_BUCKET_NAME: ${MINIO_BUCKET_NAME:-default_bucket}
-    entrypoint: ["/bin/sh", "-c"]
-    command:
-      - |
-        set -e
-        mc alias set local http://minio:9000 "$${MINIO_ROOT_USER}" "$${MINIO_ROOT_PASSWORD}"
-        mc mb --ignore-existing "local/$${MINIO_BUCKET_NAME}"
-        mc mb --ignore-existing local/templates
-        mc mb --ignore-existing local/registrant-photos || true
-        exit 0
-    restart: "no"
-
   keycloak:
     profiles: [infra, commons, pbms, farmer-registry, nsr-registry, farmer-registry-seed, nsr-registry-seed, bridge, spar, full]
     image: quay.io/keycloak/keycloak:26.0
@@ -88,23 +79,51 @@ services:
       KC_BOOTSTRAP_ADMIN_USERNAME: ${KEYCLOAK_ADMIN:-admin}
       KC_BOOTSTRAP_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:-admin}
       KC_HTTP_PORT: 8080
-      KC_HOSTNAME_STRICT: "false"
+      # Keycloak 26 hostname-v2: full frontend URL so OIDC metadata always
+      # advertises localhost for browsers even when IAM fetches via keycloak DNS.
+      KC_HOSTNAME: "http://localhost:${KEYCLOAK_PORT:-8080}"
+      KC_HOSTNAME_STRICT: "true"
       KC_HOSTNAME_STRICT_HTTPS: "false"
+      KC_HTTP_ENABLED: "true"
     ports:
       - "${KEYCLOAK_PORT:-8080}:8080"
     volumes:
       - ../keycloak/realm-export:/opt/keycloak/data/import:ro
+      # start-dev keeps its H2 store under /opt/keycloak/data/h2, which lives in
+      # the container filesystem. Without a volume here every `docker compose up`
+      # that recreates this container (each profile stage does) wipes the realm
+      # contents, and keycloak-init has to recreate ~11 clients, their roles and
+      # the dev users from scratch — several minutes per stage, during which IAM
+      # and the UIs are up against an empty realm. The realm-export mount cannot
+      # cover for it: staff-realm.json declares no clients and no users.
+      #
+      # Mounted at /data, NOT at /data/h2: the image ships /opt/keycloak/data
+      # (keycloak:root 0775) but not the h2/ subdir, which start-dev creates at
+      # runtime. Docker seeds a fresh named volume from the image directory it
+      # shadows, so /data inherits keycloak ownership and is writable; a volume
+      # at /data/h2 has no image dir to seed from, stays root-owned, and
+      # Keycloak dies with AccessDeniedException on keycloakdb.trace.db.
+      # The import bind mount above is nested deeper, so it still applies.
+      - keycloak_data:/opt/keycloak/data
     healthcheck:
       test: ["CMD-SHELL", "exec 3<>/dev/tcp/127.0.0.1/8080"]
       interval: 10s
       timeout: 5s
-      retries: 20
-      start_period: 30s
+      retries: 30
+      # First boot against the persistent keycloak_data volume runs the full
+      # Liquibase migration (148 change sets) and the realm import before the
+      # port opens — measured at 127s here, against ~40s when H2 lived in the
+      # container filesystem and was thrown away each time. The old 30s grace
+      # had infra fail with "dependency failed to start: container
+      # openg2p-keycloak is unhealthy" while Keycloak was still starting
+      # normally. Later boots reuse the migrated volume and are quick; this
+      # only has to cover the first one.
+      start_period: 240s
     restart: unless-stopped
 
   id-generator:
     profiles: [infra, commons, farmer-registry, nsr-registry, farmer-registry-seed, nsr-registry-seed, full]
-    image: ${ID_GENERATOR_IMAGE:-openg2p/openg2p-id-generator:1.0.0}
+    image: ${ID_GENERATOR_IMAGE:-openg2p/openg2p-id-generator:1.1.2}
     platform: linux/amd64
     container_name: openg2p-id-generator
     depends_on:
@@ -137,8 +156,15 @@ services:
     restart: unless-stopped
 
   keycloak-init:
-    profiles: [infra, commons, pbms, farmer-registry, nsr-registry, farmer-registry-seed, nsr-registry-seed, bridge, spar, full]
-    image: quay.io/keycloak/keycloak:26.0
+    profiles: [infra, commons, pbms, farmer-registry, nsr-registry, vsss-registry, farmer-registry-seed, nsr-registry-seed, vsss-registry-seed, bridge, spar, full]
+    # python:3.11-slim, NOT the Keycloak image. The old init shelled out to
+    # kcadm.sh, which starts a fresh JVM per operation (~1.55s measured) and
+    # has no batch mode — a full init issues ~220 of them, so a new Keycloak
+    # volume cost ~6 minutes before anything else could come up. keycloak_init.py
+    # does the same work over the Admin REST API with one bearer token and
+    # batched role assignment, in a couple of seconds. It is stdlib-only, so
+    # any python image works; this one is already pulled for other services.
+    image: python:3.11-slim
     platform: linux/amd64
     container_name: openg2p-keycloak-init
     depends_on:
@@ -155,9 +181,12 @@ services:
       KEYCLOAK_DEV_USER: ${KEYCLOAK_DEV_USER:-staff}
       KEYCLOAK_DEV_PASSWORD: ${KEYCLOAK_DEV_PASSWORD:-staff}
       KEYCLOAK_AWE_APPROVER_PASSWORD: ${KEYCLOAK_AWE_APPROVER_PASSWORD:-pass}
+      # When set (e.g. vsss-registry-staff-portal), only ensure that client + roles.
+      KEYCLOAK_ENSURE_REGISTRY_CLIENTS: ${KEYCLOAK_ENSURE_REGISTRY_CLIENTS:-}
       IAM_STAFF_PORT: ${IAM_STAFF_PORT:-8020}
       FARMER_REGISTRY_UI_PORT: ${FARMER_REGISTRY_UI_PORT:-3001}
       NSR_REGISTRY_UI_PORT: ${NSR_REGISTRY_UI_PORT:-3002}
+      VSSS_REGISTRY_UI_PORT: ${VSSS_REGISTRY_UI_PORT:-3020}
       STAFF_PORTAL_UI_PORT: ${STAFF_PORTAL_UI_PORT:-3000}
       PBMS_HTTP_PORT: ${PBMS_HTTP_PORT:-8069}
       G2P_BRIDGE_API_PORT: ${G2P_BRIDGE_API_PORT:-8002}
@@ -165,14 +194,17 @@ services:
       SPAR_BENE_API_PORT: ${SPAR_BENE_API_PORT:-8005}
       OPENG2P_WORKSPACE: /workspace
     volumes:
-      - ../scripts/keycloak-init.sh:/keycloak-init.sh:ro
-      - ../scripts/keycloak-ensure-extension-clients.sh:/keycloak-ensure-extension-clients.sh:ro
-      - ../scripts/lib/extension-manifest.sh:/scripts/lib/extension-manifest.sh:ro
+      - ../scripts/keycloak_init.py:/keycloak-init.py:ro
+      # The role list stays in its bash file so it has exactly one home;
+      # keycloak_init.py parses REGISTRY_STAFF_CLIENT_ROLES out of it.
       - ../scripts/lib/keycloak-registry-roles.sh:/scripts/lib/keycloak-registry-roles.sh:ro
+      # Custom extension clients are read straight from each
+      # .openg2p-extension.yaml here (keycloak_init.extension_clients).
       - ${OPENG2P_WORKSPACE:-../openg2p-workspace}:/workspace:ro
-    entrypoint: ["/bin/bash", "/keycloak-init.sh"]
+    entrypoint: ["python3", "/keycloak-init.py"]
     restart: "no"
 
 volumes:
   postgres_data:
   minio_data:
+  keycloak_data:

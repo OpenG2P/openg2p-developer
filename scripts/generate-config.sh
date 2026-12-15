@@ -15,6 +15,10 @@ fi
 OPENG2P_WORKSPACE="$(workspace_open)"
 ODOO_PATH="${ODOO_PATH:-${OPENG2P_WORKSPACE}/odoo17}"
 PBMS_PATH="${PBMS_PATH:-${OPENG2P_WORKSPACE}/pbms}"
+# .env often stores these relative to the developer repo. Odoo is started with
+# its work directory as cwd, so a relative addons_path would miss core addons.
+ODOO_PATH="$(cd "$ROOT_DIR" && cd "$ODOO_PATH" && pwd)"
+PBMS_PATH="$(cd "$ROOT_DIR" && cd "$PBMS_PATH" && pwd)"
 GENERATED_DIR="${ROOT_DIR}/generated"
 
 POSTGRES_HOST="${POSTGRES_HOST:-localhost}"
@@ -26,6 +30,15 @@ MINIO_ENDPOINT="${MINIO_ENDPOINT:-localhost:9000}"
 MINIO_ROOT_USER="${MINIO_ROOT_USER:-admin}"
 MINIO_ROOT_PASSWORD="${MINIO_ROOT_PASSWORD:-adminsecret}"
 KEYCLOAK_URL="${KEYCLOAK_URL:-http://localhost:8080}"
+# IAM fetches OIDC metadata with Python httpx. On WSL/macOS, `localhost` often
+# resolves to IPv6 ::1 first while Keycloak is only on IPv4, causing
+# httpx.ConnectError. Docker Compose hostnames (keycloak) also fail for native IAM.
+KEYCLOAK_METADATA_URL="${KEYCLOAK_METADATA_URL:-${KEYCLOAK_URL}}"
+if [[ "${KEYCLOAK_METADATA_URL}" == *localhost* ]]; then
+  KEYCLOAK_METADATA_URL="${KEYCLOAK_METADATA_URL//localhost/127.0.0.1}"
+elif [[ "${KEYCLOAK_METADATA_URL}" == *://keycloak* ]]; then
+  KEYCLOAK_METADATA_URL="http://127.0.0.1:${KEYCLOAK_PORT:-8080}"
+fi
 
 PBMS_HTTP_PORT="${PBMS_HTTP_PORT:-8069}"
 PBMS_STAFF_API_PORT="${PBMS_STAFF_API_PORT:-8050}"
@@ -41,6 +54,9 @@ NSR_REGISTRY_STAFF_API_PORT="${NSR_REGISTRY_STAFF_API_PORT:-8011}"
 NSR_REGISTRY_UI_PORT="${NSR_REGISTRY_UI_PORT:-3002}"
 MASTER_DATA_API_PORT="${MASTER_DATA_API_PORT:-8042}"
 NSR_MASTER_DATA_API_PORT="${NSR_MASTER_DATA_API_PORT:-8043}"
+VSSS_REGISTRY_STAFF_API_PORT="${VSSS_REGISTRY_STAFF_API_PORT:-8021}"
+VSSS_REGISTRY_UI_PORT="${VSSS_REGISTRY_UI_PORT:-3020}"
+VSSS_MASTER_DATA_API_PORT="${VSSS_MASTER_DATA_API_PORT:-8044}"
 STAFF_PORTAL_UI_PORT="${STAFF_PORTAL_UI_PORT:-3000}"
 IAM_STAFF_PORT="${IAM_STAFF_PORT:-8020}"
 KEYCLOAK_IAM_CLIENT_SECRET="${KEYCLOAK_IAM_CLIENT_SECRET:-dev-iam-staff-secret}"
@@ -65,6 +81,7 @@ REGISTRY_AUTH_ENABLED="${REGISTRY_AUTH_ENABLED:-false}"
 mkdir -p \
   "${GENERATED_DIR}/farmer-registry" \
   "${GENERATED_DIR}/national-social-registry" \
+  "${GENERATED_DIR}/village-social-security-registry" \
   "${GENERATED_DIR}/pbms" \
   "${GENERATED_DIR}/iam/data" \
   "${GENERATED_DIR}/awe" \
@@ -151,7 +168,28 @@ render_registry_variant() {
     "${common[@]}"
 }
 
+# Keep only the addons directories that are present. A missing entry makes
+# Odoo 500 on every static asset (see pbms-odoo.conf.tpl), and which of these
+# exist depends on the profile the workspace was cloned with.
+PBMS_ADDONS_CANDIDATES=(
+  "${ODOO_PATH}/addons"
+  "${PBMS_PATH}/odoo/community-addons"
+  "${PBMS_PATH}/odoo"
+  "${PBMS_PATH}/odoo/extensions"
+  "${OPENG2P_WORKSPACE}/openg2p-odoo-commons"
+  "${OPENG2P_WORKSPACE}/pbms-connectors/odoo"
+)
+PBMS_ADDONS_PATH=""
+for _d in "${PBMS_ADDONS_CANDIDATES[@]}"; do
+  if [[ -d "$_d" ]]; then
+    PBMS_ADDONS_PATH="${PBMS_ADDONS_PATH:+${PBMS_ADDONS_PATH},}${_d}"
+  else
+    echo "[generate-config] skipping absent Odoo addons path: ${_d}" >&2
+  fi
+done
+
 render "${ROOT_DIR}/templates/pbms-odoo.conf.tpl" "${GENERATED_DIR}/odoo/pbms-odoo.conf" \
+  "{{PBMS_ADDONS_PATH}}" "${PBMS_ADDONS_PATH}" \
   "{{OPENG2P_WORKSPACE}}" "${OPENG2P_WORKSPACE}" \
   "{{ODOO_PATH}}" "${ODOO_PATH}" \
   "{{PBMS_PATH}}" "${PBMS_PATH}" \
@@ -160,18 +198,50 @@ render "${ROOT_DIR}/templates/pbms-odoo.conf.tpl" "${GENERATED_DIR}/odoo/pbms-od
   "{{PBMS_HTTP_PORT}}" "${PBMS_HTTP_PORT}"
 
 case "${PBMS_REGISTRY_VARIANT}" in
-  farmer-registry) PBMS_REGISTRY_DB_NAME="farmer_registry_db" ;;
-  national-social-registry) PBMS_REGISTRY_DB_NAME="nsr_registry_db" ;;
+  farmer-registry)
+    PBMS_REGISTRY_DB_NAME="farmer_registry_db"
+    PBMS_REGISTER="${PBMS_REGISTER:-farmer}"
+    ;;
+  national-social-registry)
+    PBMS_REGISTRY_DB_NAME="nsr_registry_db"
+    PBMS_REGISTER="${PBMS_REGISTER:-household}"
+    ;;
+  village-social-security-registry)
+    PBMS_REGISTRY_DB_NAME="vsss_registry_db"
+    PBMS_REGISTER="${PBMS_REGISTER:-household}"
+    ;;
   *)
     # shellcheck disable=SC1091
     source "${ROOT_DIR}/scripts/lib/extension-manifest.sh"
     if extension_manifest_load "${PBMS_REGISTRY_VARIANT}" 2>/dev/null; then
       PBMS_REGISTRY_DB_NAME="${EXTENSION_REGISTRY_DB}"
+      PBMS_REGISTER="${PBMS_REGISTER:-${EXTENSION_PBMS_REGISTER:-household}}"
     else
       PBMS_REGISTRY_DB_NAME="farmer_registry_db"
+      PBMS_REGISTER="${PBMS_REGISTER:-farmer}"
     fi
     ;;
 esac
+
+# pbms-connectors' registry adapters read one pair of variables per register:
+#   REGISTRY_ADAPTERS_<REGISTER>_CONNECTOR         db | dci
+#   REGISTRY_ADAPTERS_<REGISTER>_CONNECTION_STRING a URL
+# With no connection string the adapter raises RegistryConnectionError and every
+# PBMS task on that register fails, so the DSN is built here rather than left to
+# the operator. The password is percent-encoded: urlsplit() would otherwise choke
+# on '@' or '/' in it.
+PBMS_REGISTER_UPPER="$(printf '%s' "${PBMS_REGISTER}" | tr '[:lower:]-' '[:upper:]_')"
+PBMS_REGISTRY_CONNECTOR="${PBMS_REGISTRY_CONNECTOR:-db}"
+if [[ -n "${PBMS_REGISTRY_CONNECTION_STRING:-}" ]]; then
+  PBMS_REGISTRY_DSN="${PBMS_REGISTRY_CONNECTION_STRING}"
+elif [[ "${PBMS_REGISTRY_CONNECTOR}" == "dci" ]]; then
+  PBMS_REGISTRY_DSN="http://${POSTGRES_HOST}:${PBMS_REGISTRY_PARTNER_API_PORT:-8022}/dci/registry/sync/search?reg_type=Household&reg_record_type=Household"
+else
+  PBMS_REGISTRY_DSN="$(
+    python3 -c 'import sys,urllib.parse as u; print("postgresql://%s:%s@%s:%s/%s" % (u.quote(sys.argv[1], safe=""), u.quote(sys.argv[2], safe=""), sys.argv[3], sys.argv[4], sys.argv[5]))' \
+      "${POSTGRES_SUPERUSER:-postgres}" "${POSTGRES_PASSWORD}" "${POSTGRES_HOST}" "${POSTGRES_PORT}" "${PBMS_REGISTRY_DB_NAME}"
+  )"
+fi
 
 PBMS_SIGNING_KEY_PATH="${PBMS_SIGNING_KEY_PATH:-${OPENG2P_WORKSPACE}/g2p-bridge/test/keys/test-partner.p12}"
 PBMS_SIGNING_KEY_PASSWORD="${PBMS_SIGNING_KEY_PASSWORD:-testpartner}"
@@ -192,6 +262,10 @@ pbms_common=(
   "{{G2P_BRIDGE_API_PORT}}" "${G2P_BRIDGE_API_PORT}"
   "{{PBMS_SIGNING_KEY_PATH}}" "${PBMS_SIGNING_KEY_PATH}"
   "{{PBMS_SIGNING_KEY_PASSWORD}}" "${PBMS_SIGNING_KEY_PASSWORD}"
+  "{{PBMS_REGISTER}}" "${PBMS_REGISTER}"
+  "{{PBMS_REGISTER_UPPER}}" "${PBMS_REGISTER_UPPER}"
+  "{{PBMS_REGISTRY_CONNECTOR}}" "${PBMS_REGISTRY_CONNECTOR}"
+  "{{PBMS_REGISTRY_DSN}}" "${PBMS_REGISTRY_DSN}"
 )
 
 render "${ROOT_DIR}/templates/pbms-staff-portal-api.env.tpl" \
@@ -231,6 +305,19 @@ render_registry_variant \
   "${REGISTRY_AUTH_ENABLED}" \
   "${NSR_MASTER_DATA_API_PORT}" \
   "openg2p_registry_nsr_extension"
+
+render_registry_variant \
+  "village-social-security-registry" \
+  "vsss_registry_db" \
+  "vsss_master_data_db" \
+  "${VSSS_REGISTRY_STAFF_API_PORT}" \
+  "${VSSS_REGISTRY_UI_PORT}" \
+  "vsss_registry_worker_queue" \
+  "vsss-registry-staff-portal" \
+  "vsss-registry-staff-portal" \
+  "${REGISTRY_AUTH_ENABLED}" \
+  "${VSSS_MASTER_DATA_API_PORT}" \
+  "openg2p_registry_extensions"
 
 # shellcheck disable=SC1091
 source "${ROOT_DIR}/scripts/lib/extension-manifest.sh"
@@ -275,6 +362,7 @@ REGISTRY_OIDC_AUDIENCES="$(bash -c 'source "'"${ROOT_DIR}"'/scripts/lib/extensio
 render "${ROOT_DIR}/templates/iam-data/login_providers.json.tpl" \
   "${GENERATED_DIR}/iam/data/login_providers.json" \
   "{{KEYCLOAK_URL}}" "${KEYCLOAK_URL}" \
+  "{{KEYCLOAK_METADATA_URL}}" "${KEYCLOAK_METADATA_URL}" \
   "{{IAM_STAFF_PORT}}" "${IAM_STAFF_PORT}" \
   "{{STAFF_PORTAL_UI_PORT}}" "${STAFF_PORTAL_UI_PORT}" \
   "{{KEYCLOAK_IAM_CLIENT_SECRET}}" "${KEYCLOAK_IAM_CLIENT_SECRET}" \
@@ -284,6 +372,7 @@ AWE_CONFIG_PATH="${GENERATED_DIR}/awe/config/default.yaml"
 mkdir -p "${GENERATED_DIR}/awe/config"
 render "${ROOT_DIR}/templates/awe-config.yaml.tpl" "${AWE_CONFIG_PATH}" \
   "{{KEYCLOAK_URL}}" "${KEYCLOAK_URL}" \
+  "{{KEYCLOAK_INTERNAL_URL}}" "${KEYCLOAK_URL}" \
   "{{KEYCLOAK_REALM}}" "${KEYCLOAK_REALM}" \
   "{{KEYCLOAK_AWE_RESOLVER_CLIENT_SECRET}}" "${KEYCLOAK_AWE_RESOLVER_CLIENT_SECRET}"
 

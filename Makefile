@@ -10,23 +10,24 @@ COMPOSE_FILES := \
 	-f compose/docker-compose.bridge.yml \
 	-f compose/docker-compose.spar.yml
 
-COMPOSE_PROFILES := --profile infra --profile with-redis --profile commons --profile pbms --profile farmer-registry --profile nsr-registry --profile farmer-registry-seed --profile nsr-registry-seed --profile bridge --profile spar --profile full
+COMPOSE_PROFILES := --profile infra --profile with-redis --profile commons --profile pbms --profile farmer-registry --profile nsr-registry --profile vsss-registry --profile farmer-registry-seed --profile nsr-registry-seed --profile vsss-registry-seed --profile bridge --profile spar --profile full
 
 .DEFAULT_GOAL := help
 
-.PHONY: help setup clone generate generate-docker sync-images install-odoo install-iam install-awe install-master-data install-registry-extension install-registry-ui install-registry-db-seed install-pbms-bg-tasks install-bridge install-spar \
+.PHONY: help setup clone generate generate-docker sync-images check-pins install-odoo install-iam install-awe install-master-data install-registry-extension install-registry-ui install-registry-db-seed install-pbms-bg-tasks install-bridge install-spar \
 	infra-ensure infra-up keycloak-init infra-down up down status logs clean \
 	pbms-setup pbms-full-setup pbms-init init-pbms-bg-tasks init-bridge init-spar seed-spar-farmer-links \
 	pbms-run pbms-stop free-native-stack free-spar-ports \
 	start-pbms-bg-tasks start-spar start-bridge \
 	verify-native-stack verify-pbms verify-registry verify-bridge verify-spar retry-bridge-fa \
-	farmer-registry-run nsr-registry-run bridge-run spar-run iam-run awe-run \
+	farmer-registry-run nsr-registry-run vsss-registry-run bridge-run spar-run iam-run awe-run \
 	farmer-setup farmer-registry-init farmer-registry-migrate farmer-registry-seed farmer-registry-fix-seed-enums farmer-registry-validate-seed \
-	nsr-setup nsr-registry-init nsr-registry-migrate nsr-registry-seed seed-registry iam-init awe-init master-data-init master-data-seed \
+	nsr-setup nsr-registry-init nsr-registry-migrate nsr-registry-seed vsss-setup vsss-registry-init vsss-registry-migrate vsss-registry-seed seed-registry iam-init iam-sync-login-providers awe-init master-data-init master-data-seed \
 	extension-package extension-setup extension-run extension-init extension-migrate extension-seed clone-profiles \
-	up-infra up-pbms up-farmer-registry up-nsr-registry up-farmer-registry-seed up-nsr-registry-seed up-bridge up-spar up-full \
-	docker-farmer-up docker-nsr-up docker-registry-up docker-registry-init \
-	docker-farmer-continue docker-nsr-continue docker-down docker-all-up docker-clean
+	up-infra up-pbms up-farmer-registry up-nsr-registry up-vsss-registry up-farmer-registry-seed up-nsr-registry-seed up-vsss-registry-seed up-bridge up-spar up-full \
+	docker-farmer-up docker-nsr-up docker-vsss-up docker-vsss-build vsss-pbms-connector-up vsss-connector-up docker-registry-up docker-registry-init \
+	docker-farmer-continue docker-nsr-continue docker-vsss-continue docker-down docker-all-up docker-clean \
+	ext-up ext-registry-up ext-pbms-up ext-connector-up ext-odk-mock-up ext-odk-pipeline ext-verify ext-down ext-selftest
 
 help: ## Show available targets
 	@grep -E '^[a-zA-Z0-9_-]+:.*##' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  \033[36m%-24s\033[0m %s\n", $$1, $$2}'
@@ -34,7 +35,7 @@ help: ## Show available targets
 setup: clone generate ## Clone repos (PROFILE=registry) and generate local configs
 	@echo "Setup complete (profile: $(or $(PROFILE),registry)). Next: make infra-up"
 
-clone: ## Clone product repos for a profile (PROFILE=registry|national-social-registry|farmer-registry|pbms|bridge|spar|full)
+clone: ## Clone product repos for a profile (PROFILE=registry|national-social-registry|village-social-security-registry|farmer-registry|pbms|bridge|spar|full)
 	@bash scripts/clone-repos.sh "$(or $(PROFILE),registry)"
 
 clone-profiles: ## List available clone/setup profiles
@@ -48,6 +49,9 @@ generate-docker: ## Generate Docker-network env files under generated/**/docker/
 
 sync-images: ## Sync versions.yaml image pins into .env / .env.example
 	@bash scripts/sync-image-env.sh
+
+check-pins: ## Verify deployment-pin coherence (platform pin vs variant repos, no floating tags)
+	@python3 scripts/check-pins.py
 
 install-odoo: ## Install Odoo 17 Python dependencies into a venv
 	@bash scripts/install-odoo-deps.sh
@@ -67,7 +71,7 @@ install-registry-extension: ## Install domain extension (VARIANT=farmer-registry
 install-registry-ui: ## Install npm deps for Gen2 staff UI (registry-platform/ui/staff-ui)
 	@bash scripts/install-registry-ui.sh
 
-install-registry-db-seed: ## Install db-seed Python deps (VARIANT=farmer-registry|national-social-registry|custom)
+install-registry-db-seed: ## Install db-seed Python deps (VARIANT=farmer-registry|national-social-registry|village-social-security-registry|custom)
 	@test -n "$(VARIANT)" || (echo "Set VARIANT to your registry slug (e.g. disability-registry)" >&2; exit 1)
 	@bash scripts/install-registry-db-seed.sh $(VARIANT)
 
@@ -82,6 +86,9 @@ install-master-data: ## Install Master Data API + db-seed Python dependencies
 
 iam-init: generate ## Migrate IAM schema, seed login providers, and sync variant registry applications
 	@bash scripts/init-iam.sh
+
+iam-sync-login-providers: generate ## Update iam_staff.login_providers OIDC URLs from generated JSON (no migrate)
+	@bash scripts/iam-sync-login-providers.sh
 
 awe-init: generate ## Initialise AWE schema and registry webhook callback secret
 	@bash scripts/init-awe.sh
@@ -128,7 +135,19 @@ nsr-registry-migrate: generate ## Migrate NSR schema only
 nsr-registry-seed: generate ## Seed NSR configuration and optional sample data
 	@VARIANT=national-social-registry bash scripts/seed-registry-db.sh national-social-registry
 
-seed-registry: generate ## Seed a registry variant (VARIANT=farmer-registry|national-social-registry|custom)
+vsss-setup: generate infra-up ## One-time VSSS bootstrap: IAM, AWE, migrate, and seed (honours LOAD_SAMPLE_DATA in .env)
+	@bash scripts/vsss-setup.sh
+
+vsss-registry-init: generate ## Migrate schema and seed VSSS configuration
+	@VARIANT=village-social-security-registry bash scripts/init-registry-variant.sh village-social-security-registry
+
+vsss-registry-migrate: generate ## Migrate VSSS schema only
+	@VARIANT=village-social-security-registry bash scripts/migrate-registry-db.sh village-social-security-registry
+
+vsss-registry-seed: generate ## Seed VSSS configuration and optional sample data
+	@VARIANT=village-social-security-registry bash scripts/seed-registry-db.sh village-social-security-registry
+
+seed-registry: generate ## Seed a registry variant (VARIANT=farmer-registry|national-social-registry|village-social-security-registry|custom)
 	@test -n "$(VARIANT)" || (echo "Set VARIANT to your registry slug" >&2; exit 1)
 	@VARIANT=$(VARIANT) bash scripts/seed-registry-db.sh $(VARIANT)
 
@@ -156,11 +175,7 @@ extension-run: generate ## Run custom extension natively (NAME=disability-regist
 	@bash scripts/run-registry-variant.sh "$(NAME)"
 
 infra-ensure: ## Start infra containers if stopped (no Keycloak provisioning)
-	@test -f .env || cp .env.example .env
-	@bash -c 'set -a; source .env; set +a; \
-		profiles=(--profile infra); \
-		if [[ "$${USE_EXTERNAL_REDIS:-false}" != "true" ]]; then profiles+=(--profile with-redis); fi; \
-		$(COMPOSE) $(COMPOSE_FILES) "$${profiles[@]}" up -d'
+	@bash scripts/infra-compose-up.sh
 
 keycloak-init: infra-ensure ## Provision Keycloak staff realm and OIDC clients
 	@bash -c 'set -a; source .env; set +a; $(COMPOSE) -f compose/docker-compose.infra.yml --profile infra up keycloak-init --abort-on-container-exit' || true
@@ -206,13 +221,19 @@ up-farmer-registry: docker-farmer-up ## Docker Farmer only: infra + IAM + AWE + 
 
 up-nsr-registry: docker-nsr-up ## Docker NSR only: infra + IAM + AWE + NSR + seed (no Farmer)
 
+up-vsss-registry: docker-vsss-up ## Docker VSSS only: infra + IAM + AWE + VSSS + seed
+
 up-farmer-registry-seed: generate-docker infra-up ## Run Farmer Registry db-seed container (after migrate)
 	@bash -c 'set -a; source .env; set +a; export USE_EXTERNAL_REDIS=false; \
-		$(COMPOSE) $(COMPOSE_FILES) --profile farmer-registry-seed run --rm --no-deps farmer-registry-db-seed'
+		$(COMPOSE) $(COMPOSE_FILES) --profile infra --profile with-redis --profile farmer-registry-seed run --rm --no-deps farmer-registry-db-seed'
 
 up-nsr-registry-seed: generate-docker infra-up ## Run NSR db-seed container (after migrate)
 	@bash -c 'set -a; source .env; set +a; export USE_EXTERNAL_REDIS=false; \
-		$(COMPOSE) $(COMPOSE_FILES) --profile nsr-registry-seed run --rm --no-deps nsr-registry-db-seed'
+		$(COMPOSE) $(COMPOSE_FILES) --profile infra --profile with-redis --profile nsr-registry-seed run --rm --no-deps nsr-registry-db-seed'
+
+up-vsss-registry-seed: generate-docker infra-up ## Run VSSS db-seed container (after migrate)
+	@bash -c 'set -a; source .env; set +a; export USE_EXTERNAL_REDIS=false; \
+		$(COMPOSE) $(COMPOSE_FILES) --profile infra --profile with-redis --profile vsss-registry-seed run --rm --no-deps vsss-registry-db-seed'
 
 up-bridge: generate infra-up ## Start infra + containerized G2P Bridge (if images exist)
 	@$(COMPOSE) $(COMPOSE_FILES) --profile bridge up -d
@@ -235,6 +256,56 @@ docker-farmer-continue: ## Resume Farmer after a failed up (no teardown); RESET_
 
 docker-nsr-continue: ## Resume NSR after a failed up (no teardown); RESET_DBS=1 to remigrate
 	@bash scripts/docker-nsr-continue.sh
+
+docker-vsss-up: ## Docker VSSS only: Keycloak+IAM+AWE+MasterData+VSSS + seed (full recreate)
+	@bash scripts/docker-vsss-up.sh
+
+vsss-pbms-connector-up: ## First time: PBMS + connector against the running Docker VSSS (no second registry)
+	@bash scripts/vsss-pbms-connector-up.sh
+
+vsss-connector-up: ## Retry the registry connector only. Does not reinstall PBMS or Odoo
+	@bash scripts/vsss-connector-up.sh
+
+# ---------------------------------------------------------------------------
+# Generic per-extension stack. Set EXT to an extension slug or its short token
+# (EXT=vsss, EXT=village-social-security-registry, EXT=farmer, EXT=nsr, or a
+# custom extension bootstrapped with `make extension-package`).
+#
+# The three pieces are independent: run only the one you need. Each checks its
+# prerequisites and leaves an already-healthy piece alone.
+# ---------------------------------------------------------------------------
+ext-up: ## All three pieces for one extension + verify (EXT=vsss)
+	@bash scripts/ext-up.sh
+
+ext-registry-up: ## Registry (SR) only (EXT=vsss; FORCE_RECREATE=1 to rebuild)
+	@bash scripts/ext-registry-up.sh
+
+ext-pbms-up: ## PBMS only, with the Odoo apps installed, against a running SR (EXT=vsss)
+	@bash scripts/ext-pbms-up.sh
+
+ext-connector-up: ## Connector only + sample ODK pipeline (EXT=vsss; WITH_ODK_SAMPLE=0 to skip)
+	@bash scripts/ext-connector-up.sh
+
+ext-odk-mock-up: ## Local stand-in for ODK Central serving a sample form (EXT=vsss)
+	@bash scripts/ext-odk-mock-up.sh
+
+ext-odk-pipeline: ## Create/refresh the sample ODK pipeline and poll it once (EXT=vsss)
+	@bash scripts/ext-odk-pipeline.sh
+
+ext-verify: ## Read-only health + data-flow check across SR, PBMS and connector (EXT=vsss)
+	@bash scripts/ext-verify.sh
+
+ext-down: ## Stop the native PBMS / connector / ODK-mock processes (SR untouched)
+	@bash scripts/ext-down.sh
+
+ext-selftest: ## Portable checks for run_service / path helpers (safe from any cwd)
+	@bash scripts/lib/run-service-selftest.sh
+
+docker-vsss-build: ## Build local VSSS Docker images (staff/partner/celery/db-seed)
+	@bash scripts/docker-vsss-build.sh
+
+docker-vsss-continue: ## Resume VSSS after a failed up (no teardown); RESET_DBS=1 to remigrate
+	@bash scripts/docker-vsss-continue.sh
 
 docker-all-up: docker-registry-up ## Docker all: Farmer then NSR (full recreate each)
 
@@ -312,6 +383,9 @@ farmer-registry-run: generate ## Run Farmer Registry Gen2 natively
 
 nsr-registry-run: generate ## Run National Social Registry Gen2 natively
 	@bash scripts/run-registry-variant.sh national-social-registry
+
+vsss-registry-run: generate ## Run Village Social Security System Gen2 natively
+	@bash scripts/run-registry-variant.sh village-social-security-registry
 
 bridge-run: generate ## Alias for start-bridge
 	@bash scripts/run-bridge.sh

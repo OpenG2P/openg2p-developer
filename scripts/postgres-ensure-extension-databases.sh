@@ -21,16 +21,8 @@ if registry_variant_is_custom "$VARIANT"; then
   MASTER_DB="${EXTENSION_MASTER_DATA_DB}"
 else
   registry_variant_db_settings "$VARIANT"
-  case "$VARIANT" in
-    farmer-registry)
-      REGISTRY_DB="${REGISTRY_DB_NAME}"
-      MASTER_DB="${FARMER_MASTER_DATA_DB:-farmer_master_data_db}"
-      ;;
-    national-social-registry)
-      REGISTRY_DB="${REGISTRY_DB_NAME}"
-      MASTER_DB="${NSR_MASTER_DATA_DB:-nsr_master_data_db}"
-      ;;
-  esac
+  REGISTRY_DB="${REGISTRY_DB_NAME}"
+  MASTER_DB="${MASTER_DATA_DB_NAME}"
 fi
 
 POSTGRES_HOST="${POSTGRES_HOST:-localhost}"
@@ -68,7 +60,14 @@ for shared_db in iam_staff awe idgenerator; do
   ensure_db "$shared_db"
 done
 
-echo "[postgres] Ensuring pg_trgm on ${REGISTRY_DB} ..."
-psql -d "$REGISTRY_DB" -v ON_ERROR_STOP=1 -c "CREATE EXTENSION IF NOT EXISTS pg_trgm;"
+# pg_trgm is needed wherever a trigram index is built: the registry's search
+# indexes during Alembic migration, and AWE's idx_task_search_text_gin, which
+# it creates at startup — without it awe-api dies with
+#   operator class "gin_trgm_ops" does not exist for access method "gin"
+# and the whole commons stack fails on its health check.
+for trgm_db in "$REGISTRY_DB" awe; do
+  echo "[postgres] Ensuring pg_trgm on ${trgm_db} ..."
+  psql -d "$trgm_db" -v ON_ERROR_STOP=1 -c "CREATE EXTENSION IF NOT EXISTS pg_trgm;"
+done
 
 echo "[postgres] Registry databases ready for ${VARIANT}."

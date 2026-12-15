@@ -40,6 +40,11 @@ case "$VARIANT" in
     RUN_TARGET="nsr-registry-run"
     SEED_TARGET="nsr-registry-seed"
     ;;
+  village-social-security-registry)
+    UI_PORT="${VSSS_REGISTRY_UI_PORT:-3020}"
+    RUN_TARGET="vsss-registry-run"
+    SEED_TARGET="vsss-registry-seed"
+    ;;
   *)
     extension_manifest_load "$VARIANT"
     UI_PORT="${EXTENSION_UI_PORT}"
@@ -94,7 +99,14 @@ VARIANT="$VARIANT" \
   bash "${ROOT_DIR}/scripts/seed-registry-db.sh" "$VARIANT"
 
 if registry_variant_is_custom "$VARIANT"; then
-  bash "${ROOT_DIR}/scripts/keycloak-ensure-extension-clients.sh" "$VARIANT" || true
+  # keycloak_init.py is idempotent and reads every workspace
+  # .openg2p-extension.yaml, so this ensures the custom extension's client and
+  # roles without needing kcadm (which the host usually does not have — the
+  # old keycloak-ensure-extension-clients.sh hit its "kcadm not available"
+  # guard here and silently did nothing).
+  KEYCLOAK_URL="${KEYCLOAK_URL:-http://localhost:${KEYCLOAK_PORT:-8080}}" \
+  OPENG2P_WORKSPACE="${OPENG2P_WORKSPACE:-${ROOT_DIR}/../openg2p-workspace}" \
+    python3 "${ROOT_DIR}/scripts/keycloak_init.py" || true
 fi
 
 echo

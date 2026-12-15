@@ -4,13 +4,21 @@
 
 _port_listening() {
   local port="$1"
+  # macOS netstat output does not match the Linux ss/netstat grep below; lsof is reliable.
+  if [[ "$(uname -s)" == "Darwin" ]] && command -v lsof >/dev/null 2>&1; then
+    lsof -nP -iTCP:"${port}" -sTCP:LISTEN >/dev/null 2>&1
+    return $?
+  fi
   if command -v ss >/dev/null 2>&1; then
     ss -tlnH 2>/dev/null | awk '{print $4}' | grep -Eq "(^|[.:\\*])${port}$"
-  elif command -v netstat >/dev/null 2>&1; then
-    netstat -tln 2>/dev/null | awk '{print $4}' | grep -Eq "(^|[.:\\*])${port}$"
-  else
-    ! python3 -c "import socket; s=socket.socket(); s.bind(('0.0.0.0', int('${port}'))); s.close()" 2>/dev/null
+    return $?
   fi
+  if command -v netstat >/dev/null 2>&1; then
+    netstat -tln 2>/dev/null | awk '{print $4}' | grep -Eq "(^|[.:\\*])${port}$"
+    return $?
+  fi
+  # Last resort: if bind fails, something is listening on the port.
+  ! python3 -c "import socket; s=socket.socket(); s.bind(('0.0.0.0', int('${port}'))); s.close()" 2>/dev/null
 }
 
 # True if some openg2p-* container already publishes this host port.
@@ -23,7 +31,7 @@ _port_owned_by_openg2p() {
     if docker port "$name" 2>/dev/null | grep -Eq "(0\\.0\\.0\\.0|\\[::\\]|127\\.0\\.0\\.1):${port}$"; then
       return 0
     fi
-  done < <(docker ps -a --format '{{.Names}}' 2>/dev/null | grep '^openg2p-' || true)
+  done < <(docker ps --format '{{.Names}}' 2>/dev/null | grep '^openg2p-' || true)
   return 1
 }
 
@@ -67,7 +75,11 @@ _env_set_var() {
   local key="$2"
   local value="$3"
   if grep -q "^${key}=" "$file" 2>/dev/null; then
-    sed -i "s|^${key}=.*|${key}=${value}|" "$file"
+    if sed --version >/dev/null 2>&1; then
+      sed -i "s|^${key}=.*|${key}=${value}|" "$file"
+    else
+      sed -i '' "s|^${key}=.*|${key}=${value}|" "$file"
+    fi
   else
     printf '%s=%s\n' "$key" "$value" >> "$file"
   fi
@@ -115,7 +127,7 @@ ensure_host_port() {
   fi
 }
 
-# Ensure all Docker host ports for the given variant (farmer|nsr|both).
+# Ensure all Docker host ports for the given variant (farmer|nsr|vsss|both).
 docker_registry_ensure_ports() {
   local variant="${1:-both}"
   PORTS_CHANGED=0
@@ -123,11 +135,25 @@ docker_registry_ensure_ports() {
 
   echo "Checking host ports (auto-pick if busy) ..."
 
-  # Keep preferred UI layout stable: hub 3000 / farmer 3001 / nsr 3002.
-  # When a preferred port is busy, auto-pick must not steal another UI's preferred port.
+  # Keep preferred UI layout stable: hub 3000 / farmer 3001 / nsr 3002 / vsss 3020.
+  # When a preferred port is busy, auto-pick must not steal another service's port.
   _reserve_port 3000
   _reserve_port 3001
   _reserve_port 3002
+  _reserve_port 3020
+  # IAM must not land on VSSS staff/partner (8021/8022) when 8020 is busy.
+  _reserve_port 8001
+  _reserve_port 8006
+  _reserve_port 8011
+  _reserve_port 8012
+  _reserve_port 8020
+  _reserve_port 8021
+  _reserve_port 8022
+  _reserve_port 8030
+  _reserve_port 8031
+  _reserve_port 8042
+  _reserve_port 8043
+  _reserve_port 8044
 
   ensure_host_port POSTGRES_PORT "${POSTGRES_PORT:-5433}" "Postgres"
   ensure_host_port REDIS_PORT "${REDIS_PORT:-6379}" "Redis"
@@ -137,12 +163,15 @@ docker_registry_ensure_ports() {
   ensure_host_port ID_GENERATOR_PORT "${ID_GENERATOR_PORT:-8040}" "ID Generator"
   ensure_host_port MASTER_DATA_API_PORT "${MASTER_DATA_API_PORT:-8042}" "Farmer Master Data"
   ensure_host_port NSR_MASTER_DATA_API_PORT "${NSR_MASTER_DATA_API_PORT:-8043}" "NSR Master Data"
+  ensure_host_port VSSS_MASTER_DATA_API_PORT "${VSSS_MASTER_DATA_API_PORT:-8044}" "VSSS Master Data"
   ensure_host_port IAM_STAFF_PORT "${IAM_STAFF_PORT:-8020}" "IAM"
   ensure_host_port AWE_API_PORT "${AWE_API_PORT:-8030}" "AWE API"
   ensure_host_port AWE_UI_PORT "${AWE_UI_PORT:-8031}" "AWE UI"
   ensure_host_port STAFF_PORTAL_UI_PORT "${STAFF_PORTAL_UI_PORT:-3000}" "Staff Portal hub"
 
   case "$variant" in
+    infra)
+      ;;
     farmer)
       ensure_host_port FARMER_REGISTRY_STAFF_API_PORT "${FARMER_REGISTRY_STAFF_API_PORT:-8001}" "Farmer API"
       ensure_host_port FARMER_REGISTRY_PARTNER_API_PORT "${FARMER_REGISTRY_PARTNER_API_PORT:-8006}" "Farmer partner"
@@ -157,6 +186,11 @@ docker_registry_ensure_ports() {
       ensure_host_port NSR_REGISTRY_UI_PORT 3002 "NSR UI"
       _env_set_var "${ROOT_DIR}/.env" FARMER_REGISTRY_UI_PORT 3001
       export FARMER_REGISTRY_UI_PORT=3001
+      ;;
+    vsss)
+      ensure_host_port VSSS_REGISTRY_STAFF_API_PORT "${VSSS_REGISTRY_STAFF_API_PORT:-8021}" "VSSS API"
+      ensure_host_port VSSS_REGISTRY_PARTNER_API_PORT "${VSSS_REGISTRY_PARTNER_API_PORT:-8022}" "VSSS partner"
+      ensure_host_port VSSS_REGISTRY_UI_PORT 3020 "VSSS UI"
       ;;
     both|*)
       ensure_host_port FARMER_REGISTRY_STAFF_API_PORT "${FARMER_REGISTRY_STAFF_API_PORT:-8001}" "Farmer API"

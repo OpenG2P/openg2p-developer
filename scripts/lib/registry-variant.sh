@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Shared helpers for Registry Gen2 domain variants.
 
+# Retry pip on flaky git+https clones (see lib/pip-retry.sh).
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/pip-retry.sh"
+
 registry_variant_root() {
   echo "$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 }
@@ -35,7 +38,7 @@ registry_variant_is_custom() {
 
 registry_variant_validate() {
   local variant="$1"
-  if [[ "$variant" == "farmer-registry" || "$variant" == "national-social-registry" ]]; then
+  if [[ "$variant" == "farmer-registry" || "$variant" == "national-social-registry" || "$variant" == "village-social-security-registry" ]]; then
     return 0
   fi
   # shellcheck disable=SC1091
@@ -44,7 +47,7 @@ registry_variant_validate() {
     return 0
   fi
   echo "Unknown VARIANT '${variant}'." >&2
-  echo "Built-in: farmer-registry, national-social-registry" >&2
+  echo "Built-in: farmer-registry, national-social-registry, village-social-security-registry" >&2
   echo "Custom: bootstrap with make extension-package NAME=${variant}" >&2
   return 1
 }
@@ -94,6 +97,15 @@ registry_variant_paths() {
       MASTER_DATA_PACK_DOMAINS="${MASTER_DATA_PACK_DOMAINS:-}"
       LABEL="National Social Registry"
       ;;
+    village-social-security-registry)
+      PRODUCT_REPO="${OPENG2P_WORKSPACE}/village-social-security-registry"
+      EXTENSION_DIR="${PRODUCT_REPO}/openg2p-registry-vsss-extension"
+      DB_SEED_DIR="${PRODUCT_REPO}/docker/db-seed"
+      UI_DIR="${VSSS_REGISTRY_UI_PATH:-$DEFAULT_UI_DIR}"
+      MASTER_DATA_API_PORT="${VSSS_MASTER_DATA_API_PORT:-8044}"
+      MASTER_DATA_PACK_DOMAINS="${MASTER_DATA_PACK_DOMAINS:-}"
+      LABEL="Village Social Security System"
+      ;;
     *)
       # shellcheck disable=SC1091
       source "$(dirname "${BASH_SOURCE[0]}")/extension-manifest.sh"
@@ -137,6 +149,11 @@ registry_variant_db_settings() {
       MASTER_DATA_DB_NAME="${NSR_MASTER_DATA_DB:-nsr_master_data_db}"
       REGISTRY_STAFF_API_PORT="${NSR_REGISTRY_STAFF_API_PORT:-8011}"
       ;;
+    village-social-security-registry)
+      REGISTRY_DB_NAME="${VSSS_REGISTRY_DB:-vsss_registry_db}"
+      MASTER_DATA_DB_NAME="${VSSS_MASTER_DATA_DB:-vsss_master_data_db}"
+      REGISTRY_STAFF_API_PORT="${VSSS_REGISTRY_STAFF_API_PORT:-8021}"
+      ;;
     *)
       # shellcheck disable=SC1091
       source "$(dirname "${BASH_SOURCE[0]}")/extension-manifest.sh"
@@ -173,7 +190,69 @@ registry_variant_run_sql_tree() {
   fi
 
   local sql_files
-  sql_files="$(find "$dir" -name '*.sql' -type f | sort)"
+  # Seed order is explicit, not alphabetical. Plain `find | sort` gets several
+  # parent/child pairs backwards because the child's filename sorts first:
+  #   g2p_attribute_values.sql       before g2p_attributes.sql       ('_' < 's')
+  #   g2p_registry_theme_values.sql  before g2p_registry_themes.sql  ('_' < 's')
+  #   ..._score_contributing_...sql  before ..._score_definitions.sql ('c' < 'd')
+  #   incoming_model_register_...sql before incoming_model_semantic_...sql
+  # and connector_websub_rules.sql inserts into incoming_templates,
+  # incoming_model_key_paths AND incoming_model_semantic_patterns, so it has to
+  # run after all three rather than first on the alphabet.
+  #
+  # Anything unranked falls to 500 and is applied alphabetically after the
+  # ranked files, which is safe for leaf tables.
+  sql_files="$(
+    find "$dir" -name '*.sql' -type f | python3 -c '
+import os, sys
+files = [line.strip() for line in sys.stdin if line.strip()]
+rank = {
+    # lookups first — everything else references attribute values
+    "g2p_attributes.sql": 10,
+    "g2p_attribute_values.sql": 11,
+    # register definitions, then what hangs off them
+    "g2p_register_definitions.sql": 20,
+    "g2p_register_schemas.sql": 21,
+    "g2p_register_sections.sql": 22,
+    "g2p_register_ui_tabs.sql": 23,
+    "g2p_register_ui_tab_sections.sql": 24,
+    # score definitions before the attributes that contribute to them
+    "g2p_register_score_definitions.sql": 25,
+    "g2p_register_score_contributing_attributes.sql": 26,
+    # intake forms reference registers
+    "g2p_intake_form_definitions.sql": 30,
+    "g2p_intake_form_ui_tabs.sql": 31,
+    "g2p_intake_form_ui_tab_sections.sql": 32,
+    # registry configuration
+    "g2p_input_mechanisms.sql": 40,
+    "g2p_registry_configuration.sql": 41,
+    "g2p_registry_languages.sql": 42,
+    "g2p_registry_themes.sql": 43,
+    "g2p_registry_theme_values.sql": 44,
+    "g2p_registry_vc_configurations.sql": 45,
+    # data models, then the documents the inbound rules point at
+    "data_models.sql": 50,
+    "connector_websub_data_models.sql": 51,
+    "g2p_registry_documents.sql": 52,
+    "connector_websub_documents.sql": 53,
+    # inbound message rules, parents before children
+    "incoming_model_key_paths.sql": 60,
+    "incoming_model_semantic_patterns.sql": 61,
+    "incoming_model_register_semantic_patterns.sql": 62,
+    "incoming_templates.sql": 63,
+    # writes into key_paths + semantic_patterns + incoming_templates
+    "connector_websub_rules.sql": 64,
+    # AWE policy bindings reference registers and intake forms
+    "g2p_registry_awe_policy_configurations.sql": 70,
+    # outbound templates last
+    "outgoing_templates.sql": 80,
+}
+def key(path):
+    return (rank.get(os.path.basename(path), 500), path)
+for path in sorted(files, key=key):
+    print(path)
+'
+  )"
   if [[ -z "$sql_files" ]]; then
     echo "[seed] No SQL files in ${dir}, skipping."
     return 0

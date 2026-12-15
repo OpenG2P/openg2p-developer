@@ -6,7 +6,7 @@ name: openg2p-developer
 services:
   iam-staff-api:
     profiles: [commons, farmer-registry, nsr-registry, full]
-    image: ${IAM_STAFF_PORTAL_API_IMAGE:-openg2p/iam-staff-portal-api:1.3.0}
+    image: ${IAM_STAFF_PORTAL_API_IMAGE:-openg2p/iam-staff-portal-api:1.4.4-rc.125}
     container_name: openg2p-iam-staff-api
     extra_hosts:
       - "localhost:host-gateway"
@@ -42,7 +42,7 @@ services:
   # Service name must be `awe` — AWE UI nginx proxies /v1/awe/ to awe:8000.
   awe:
     profiles: [commons, farmer-registry, nsr-registry, full]
-    image: ${AWE_API_IMAGE:-registry.gitlab.com/openg2p/awe/openg2p-awe:0.0.0-develop.67}
+    image: ${AWE_API_IMAGE:-openg2p/openg2p-awe:1.2.2}
     container_name: openg2p-awe-api
     extra_hosts:
       - "localhost:host-gateway"
@@ -75,7 +75,7 @@ services:
 
   awe-ui:
     profiles: [commons, farmer-registry, nsr-registry, full]
-    image: ${AWE_UI_IMAGE:-registry.gitlab.com/openg2p/awe/openg2p-awe-ui:0.0.0-develop.67}
+    image: ${AWE_UI_IMAGE:-openg2p/openg2p-awe-ui:1.2.2}
     container_name: openg2p-awe-ui
     depends_on:
       awe:
@@ -84,13 +84,24 @@ services:
       - ../generated/awe/docker/admin-ui.config.json:/usr/share/nginx/html/config.json:ro
     ports:
       - "${AWE_UI_PORT:-8031}:8080"
+    # The image's own healthcheck probes http://localhost:8080/. /etc/hosts maps
+    # localhost to both 127.0.0.1 and ::1, wget tries ::1 first, and the image's
+    # nginx only has `listen 8080;` (IPv4) — so the check always got "Connection
+    # refused" and the container sat `unhealthy` while serving traffic perfectly
+    # well on the mapped port. Probe the IPv4 loopback explicitly.
+    healthcheck:
+      test: ["CMD-SHELL", "wget --quiet --spider http://127.0.0.1:8080/ || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
     restart: unless-stopped
 
   # Hub Staff Portal — single page with links to Farmer / NSR / other apps (from IAM).
   # Farmer and NSR each keep their own registry UI services.
   staff-portal-ui:
     profiles: [commons, farmer-registry, nsr-registry, full]
-    image: ${STAFF_PORTAL_UI_IMAGE:-openg2p/openg2p-staff-portal-ui:0.0.0-develop.54}
+    image: ${STAFF_PORTAL_UI_IMAGE:-openg2p/openg2p-staff-portal-ui:1.2.0}
     container_name: openg2p-staff-portal-ui
     extra_hosts:
       - "localhost:host-gateway"
